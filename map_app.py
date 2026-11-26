@@ -421,7 +421,7 @@ def main() -> None:
     settings = st.columns([2, 2, 2])
     playback_speed = settings[0].select_slider(
         "Playback speed",
-        options=[0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 60.0, 300.0],
+        options=[0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 60.0, 300.0, 500.0, 1000.0],
         value=1.0,
         format_func=lambda speed: f"{speed:g}x",
     )
