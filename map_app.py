@@ -1,6 +1,7 @@
 # streamlit run map_app.py [-- --csv data-one-per-second-labeled.csv]
 
 import argparse
+import hashlib
 import math
 from pathlib import Path
 import sys
@@ -31,6 +32,15 @@ RAT_COLORS = [
     [174, 76, 166],
     [42, 150, 104],
     [220, 126, 35],
+]
+MANUAL_ANOMALY_COLUMNS = [
+    "hop_id",
+    "rat_id",
+    "timestamp",
+    "from_site",
+    "to_site",
+    "distance_km",
+    "marked_at_utc",
 ]
 
 
@@ -63,6 +73,58 @@ def load_data(data_file: Path) -> pd.DataFrame:
     data["tower_key"] = data["network"].astype(str) + ":" + data["eci_nci"].astype(str)
     data["rat_label"] = data["rat_id"].astype(str)
     return data
+
+
+def load_manual_anomalies(anomalies_file: Path) -> pd.DataFrame:
+    if not anomalies_file.exists():
+        return pd.DataFrame(columns=MANUAL_ANOMALY_COLUMNS)
+
+    anomalies = pd.read_csv(anomalies_file, dtype={"hop_id": str, "rat_id": str})
+    missing_columns = set(MANUAL_ANOMALY_COLUMNS).difference(anomalies.columns)
+    if missing_columns:
+        raise ValueError(
+            f"Manual anomaly file is missing required columns: "
+            f"{', '.join(sorted(missing_columns))}"
+        )
+    return anomalies[MANUAL_ANOMALY_COLUMNS].drop_duplicates("hop_id", keep="last")
+
+
+def save_manual_anomalies(
+    anomalies_file: Path,
+    anomalies: pd.DataFrame,
+    hops: pd.DataFrame,
+    marked_hop_ids: set[str],
+) -> pd.DataFrame:
+    visible_hop_ids = set(hops["hop_id"].astype(str))
+    marked_hop_ids = marked_hop_ids.intersection(visible_hop_ids)
+    updated = anomalies.loc[
+        ~anomalies["hop_id"].astype(str).isin(visible_hop_ids)
+    ].copy()
+    marked_hops = hops.loc[hops["hop_id"].astype(str).isin(marked_hop_ids)]
+    if not marked_hops.empty:
+        marked_at = pd.Timestamp.now(tz="UTC").isoformat()
+        updated = pd.concat(
+            [
+                updated,
+                pd.DataFrame(
+                    [
+                        {
+                            "hop_id": str(hop.hop_id),
+                            "rat_id": str(hop.rat_id),
+                            "timestamp": pd.Timestamp(hop.timestamp).isoformat(),
+                            "from_site": hop.from_site,
+                            "to_site": hop.to_site,
+                            "distance_km": float(hop.distance_meters) / 1000,
+                            "marked_at_utc": marked_at,
+                        }
+                        for hop in marked_hops.itertuples(index=False)
+                    ]
+                ),
+            ],
+            ignore_index=True,
+        )
+    updated.to_csv(anomalies_file, index=False)
+    return updated[MANUAL_ANOMALY_COLUMNS]
 
 
 def destination(latitude: float, longitude: float, bearing: float, distance: float) -> list[float]:
@@ -166,8 +228,19 @@ def build_site_timeline(events: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFram
             )
             from_position = [float(previous["longitude"]), float(previous["latitude"])]
             to_position = [float(current["longitude"]), float(current["latitude"])]
+            hop_identity = "\0".join(
+                [
+                    str(rat_id),
+                    pd.Timestamp(current["timestamp"]).isoformat(),
+                    str(previous["network"]),
+                    str(previous["eci_nci"]),
+                    str(current["network"]),
+                    str(current["eci_nci"]),
+                ]
+            )
             hops.append(
                 {
+                    "hop_id": hashlib.sha256(hop_identity.encode("utf-8")).hexdigest(),
                     "timestamp": current["timestamp"],
                     "next_timestamp": next_timestamp,
                     "rat_id": rat_id,
@@ -189,6 +262,7 @@ def build_site_timeline(events: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFram
     hop_timeline = pd.DataFrame(
         hops,
         columns=[
+            "hop_id",
             "timestamp",
             "next_timestamp",
             "rat_id",
@@ -241,6 +315,13 @@ def main() -> None:
         data = load_data(data_file)
     except (FileNotFoundError, ValueError, pd.errors.ParserError) as error:
         st.error(f"Could not load {data_file.name}: {error}")
+        st.stop()
+
+    anomalies_file = data_file.with_name(f"{data_file.stem}-manual-anomalies.csv")
+    try:
+        manual_anomalies = load_manual_anomalies(anomalies_file)
+    except (OSError, ValueError, pd.errors.ParserError) as error:
+        st.error(f"Could not load {anomalies_file.name}: {error}")
         st.stop()
 
     if data.empty:
@@ -368,6 +449,7 @@ def main() -> None:
     )
     total_site_changes = int(site_summary["Site changes"].sum())
     total_distance = float(site_summary["Site-to-site distance (km)"].sum())
+    manual_anomaly_ids = set(manual_anomalies["hop_id"].astype(str))
 
     metric_columns = st.columns(4)
     metric_columns[0].metric("Events in window", f"{len(events):,}")
@@ -526,7 +608,9 @@ def main() -> None:
                 flags.append("Short dwell")
             if hop.distance_meters / 1000 > large_jump_threshold_km:
                 flags.append("Long jump")
-            if "Short dwell" in flags and "Long jump" in flags:
+            if hop.hop_id in manual_anomaly_ids:
+                color = [190, 60, 220, alpha]
+            elif "Short dwell" in flags and "Long jump" in flags:
                 color = [255, 0, 180, alpha]
             elif "Short dwell" in flags:
                 color = [255, 62, 50, alpha]
@@ -541,11 +625,19 @@ def main() -> None:
                 else "ongoing / not yet known"
             )
             flag_label = ", ".join(flags) if flags else "No threshold flag"
+            if hop.hop_id in manual_anomaly_ids:
+                flag_label = f"{flag_label}; manually marked anomaly"
             hop_time = hop.timestamp.strftime("%Y-%m-%d %H:%M:%S.%f UTC")
             trail_segments.append(
                 {
+                    "hop_id": hop.hop_id,
                     "path": [hop.from_position, hop.to_position],
                     "color": color,
+                    "rat_id": hop.rat_id,
+                    "timestamp": hop.timestamp.isoformat(),
+                    "from_site": hop.from_site,
+                    "to_site": hop.to_site,
+                    "distance_meters": hop.distance_meters,
                     "label": f"RAT {hop.rat_id}: {hop.from_site} to {hop.to_site}",
                     "details": (
                         f"{hop_time}; {hop.distance_meters / 1000:.2f} km; "
@@ -574,6 +666,7 @@ def main() -> None:
             layers.append(
                 pdk.Layer(
                     "PolygonLayer",
+                    id="coverage-sectors",
                     data=live_sectors,
                     get_polygon="polygon",
                     get_fill_color="color",
@@ -589,6 +682,7 @@ def main() -> None:
         layers.append(
             pdk.Layer(
                 "ScatterplotLayer",
+                id="tower-sites",
                 data=sites,
                 get_position="[longitude, latitude]",
                 get_fill_color="color",
@@ -607,6 +701,7 @@ def main() -> None:
             layers.append(
                 pdk.Layer(
                     "PathLayer",
+                    id="handoff-trail",
                     data=trail_segments,
                     get_path="path",
                     get_color="color",
@@ -618,6 +713,7 @@ def main() -> None:
         layers.append(
             pdk.Layer(
                 "ScatterplotLayer",
+                id="current-sites",
                 data=current_markers,
                 get_position="[longitude, latitude]",
                 get_fill_color="color",
@@ -647,7 +743,11 @@ def main() -> None:
                 "style": {"backgroundColor": "#1f2937", "color": "white"},
             },
         )
-        st.pydeck_chart(deck, width="stretch")
+        st.pydeck_chart(
+            deck,
+            width="stretch",
+            alt="Tower sites and handoff paths for the selected playback time",
+        )
 
         recent_hops = all_hops.loc[all_hops["timestamp"] <= current_time].sort_values(
             "timestamp", ascending=False, kind="stable"
@@ -664,6 +764,7 @@ def main() -> None:
                 flags.append("Long jump")
             hop_rows.append(
                 {
+                    "hop_id": hop.hop_id,
                     "RAT ID": hop.rat_id,
                     "Timestamp (UTC)": hop.timestamp.strftime("%Y-%m-%d %H:%M:%S.%f"),
                     "From site": hop.from_site,
@@ -671,19 +772,52 @@ def main() -> None:
                     "Distance (km)": hop.distance_meters / 1000,
                     "Dwell at destination (s)": dwell_seconds,
                     "Review": ", ".join(flags),
+                    "Manual anomaly": hop.hop_id in manual_anomaly_ids,
                 }
             )
         st.subheader("Recent hops at playhead")
         if hop_rows:
-            st.dataframe(
-                pd.DataFrame(hop_rows).round(
-                    {"Distance (km)": 2, "Dwell at destination (s)": 1}
-                ),
+            hop_table = pd.DataFrame(hop_rows).round(
+                {"Distance (km)": 2, "Dwell at destination (s)": 1}
+            )
+            st.caption(
+                "Check or clear the Manual anomaly boxes for the hops you want to label, "
+                "then save your changes."
+            )
+            hop_editor_key = hashlib.sha256(
+                "\0".join(hop_table["hop_id"].astype(str)).encode("utf-8")
+            ).hexdigest()
+            edited_hops = st.data_editor(
+                hop_table,
+                column_config={"hop_id": None},
+                disabled=[
+                    column
+                    for column in hop_table.columns
+                    if column != "Manual anomaly"
+                ],
                 hide_index=True,
                 width="stretch",
+                key=f"recent_hops_{hop_editor_key}",
+                alt="Recent handoffs with editable manual anomaly labels",
             )
+            if st.button("Save manual anomaly labels", key=f"save_{hop_editor_key}"):
+                marked_hop_ids = set(
+                    edited_hops.loc[edited_hops["Manual anomaly"], "hop_id"].astype(str)
+                )
+                try:
+                    save_manual_anomalies(
+                        anomalies_file, manual_anomalies, recent_hops, marked_hop_ids
+                    )
+                except OSError as error:
+                    st.error(f"Could not save {anomalies_file.name}: {error}")
+                else:
+                    st.rerun(scope="app")
         else:
             st.info("No site changes have occurred by this playhead.")
+        st.caption(
+            f"{len(manual_anomalies)} manually marked handoff(s); "
+            f"saved in {anomalies_file.name}."
+        )
         if reached_end:
             st.rerun(scope="app")
 
