@@ -1,3 +1,5 @@
+# streamlit run map_app.py
+
 import math
 from pathlib import Path
 
