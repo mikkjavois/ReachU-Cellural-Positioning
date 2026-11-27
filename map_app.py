@@ -1,15 +1,16 @@
-# streamlit run map_app.py
+# streamlit run map_app.py [-- --csv data-one-per-second-labeled.csv]
 
+import argparse
 import math
 from pathlib import Path
+import sys
 
 import pandas as pd
 import pydeck as pdk
 import streamlit as st
 
 
-#DATA_FILE = Path(__file__).resolve().with_name("data-original.csv")
-DATA_FILE = Path(__file__).resolve().with_name("data-one-per-second.csv")
+DEFAULT_DATA_FILE = Path(__file__).resolve().with_name("data-one-per-second.csv")
 
 REQUIRED_COLUMNS = {
     "timestamp",
@@ -34,11 +35,15 @@ RAT_COLORS = [
 
 
 @st.cache_data
-def load_data() -> pd.DataFrame:
-    data = pd.read_csv(DATA_FILE)
+def load_data(data_file: Path) -> pd.DataFrame:
+    data = pd.read_csv(data_file)
     missing_columns = REQUIRED_COLUMNS.difference(data.columns)
     if missing_columns:
         raise ValueError(f"CSV is missing required columns: {', '.join(sorted(missing_columns))}")
+
+    if "anomaly_label" in data.columns:
+        is_anomaly = data["anomaly_label"].astype(str).str.strip().str.casefold().eq("anomaly")
+        data = data.loc[~is_anomaly].copy()
 
     data["timestamp"] = pd.to_datetime(data["timestamp"], utc=True, errors="raise")
     numeric_columns = [
@@ -210,7 +215,20 @@ def map_zoom(towers: pd.DataFrame) -> float:
     return max(2.0, min(13.0, math.log2(360 / span) - 1))
 
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Display tower-site hops from a CSV file.")
+    parser.add_argument(
+        "--csv",
+        type=Path,
+        default=DEFAULT_DATA_FILE,
+        help="CSV file to read (default: data-one-per-second.csv)",
+    )
+    args, _ = parser.parse_known_args(sys.argv[1:])
+    return args
+
+
 def main() -> None:
+    data_file = parse_args().csv
     st.set_page_config(page_title="Animated Tower-Site Hops", layout="wide")
     st.title("Animated tower-site hops")
     st.caption(
@@ -220,9 +238,13 @@ def main() -> None:
     )
 
     try:
-        data = load_data()
+        data = load_data(data_file)
     except (FileNotFoundError, ValueError, pd.errors.ParserError) as error:
-        st.error(f"Could not load {DATA_FILE.name}: {error}")
+        st.error(f"Could not load {data_file.name}: {error}")
+        st.stop()
+
+    if data.empty:
+        st.info(f"No non-anomalous observations found in {data_file.name}.")
         st.stop()
 
     with st.sidebar:
