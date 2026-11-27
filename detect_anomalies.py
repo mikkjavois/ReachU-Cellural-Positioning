@@ -64,10 +64,31 @@ def classify_excursion(
     middle: list[LocationRun],
     right: LocationRun,
     t: Thresholds,
+    max_speed_kmh: float = 160.0
 ) -> str | None:
     """Classify whether middle location runs represent a spatial excursion anomaly."""
     middle_locs = [(r.lat, r.lon) for r in middle]
     left_loc, right_loc = (left.lat, left.lon), (right.lat, right.lon)
+
+    # 1. Calculate total path distance (A1 -> B1 -> ... -> Bn -> A2)
+    path = [left_loc] + middle_locs + [right_loc]
+    total_path_dist_m = sum(
+        haversine(path[k], path[k + 1]) for k in range(len(path) - 1)
+    )
+
+    # 2. Calculate elapsed duration across the excursion
+    excursion_duration_sec = (middle[-1].end_time - middle[0].start_time).total_seconds()
+    if excursion_duration_sec <= 0:
+        excursion_duration_sec = 1.0  # Avoid division by zero for instant events
+
+    # 3. Calculate apparent speed during the hop (meters/sec -> km/h)
+    speed_kmh = (total_path_dist_m / excursion_duration_sec) * 3.6
+
+    # 4. FLAG ANOMALY: If required speed is physically impossible for a vehicle
+    if speed_kmh > max_speed_kmh:
+        if len(middle) > 1:
+            return "multi_location_excursion"
+        return "ping_pong"
 
     # 1. Check if excursion points stay within a compact cluster
     center = middle_locs[0]
@@ -160,12 +181,13 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Detect short spatial location excursions in GPS trajectory data."
     )
+    defaults = Thresholds()
     parser.add_argument("--input", type=Path, default="data-one-per-second.csv")
     parser.add_argument("--output", type=Path, default="data-one-per-second-labeled.csv")
-    parser.add_argument("--anchor-radius-m", type=float, default=1_000.0)
-    parser.add_argument("--min-excursion-m", type=float, default=2_000.0)
-    parser.add_argument("--cluster-radius-m", type=float, default=1_500.0)
-    parser.add_argument("--max-excursion-seconds", type=float, default=300.0)
+    parser.add_argument("--anchor-radius-m", type=float, default=defaults.anchor_radius)
+    parser.add_argument("--min-excursion-m", type=float, default=defaults.min_excursion)
+    parser.add_argument("--cluster-radius-m", type=float, default=defaults.cluster_radius)
+    parser.add_argument("--max-excursion-seconds", type=float, default=defaults.max_duration)
     return parser.parse_args()
 
 
