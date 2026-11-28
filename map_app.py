@@ -28,13 +28,41 @@ REQUIRED_COLUMNS = {
     "is_anomaly",
 }
 EARTH_RADIUS_METERS = 6_371_008.8
-ANOMALY_COLOR = [255, 55, 75]
+ANOMALY_REASON_COLORS = {
+    "detour_or_ping_pong": [255, 55, 75],
+    "isolated_speed_spike": [0, 210, 190],
+}
+ANOMALY_REASON_LABELS = {
+    "detour_or_ping_pong": "Detour or ping-pong",
+    "isolated_speed_spike": "Isolated speed spike",
+}
 RAT_COLORS = [
     [35, 122, 200],
     [174, 76, 166],
     [42, 150, 104],
     [220, 126, 35],
 ]
+
+
+def normalized_anomaly_reason(reason: object) -> str:
+    if pd.isna(reason) or not str(reason).strip():
+        return "unspecified"
+    return str(reason).strip()
+
+
+def anomaly_reason_label(reason: object) -> str:
+    normalized_reason = normalized_anomaly_reason(reason)
+    return ANOMALY_REASON_LABELS.get(
+        normalized_reason, normalized_reason.replace("_", " ").capitalize()
+    )
+
+
+def anomaly_reason_color(reason: object, alpha: int = 255) -> list[int]:
+    normalized_reason = normalized_anomaly_reason(reason)
+    color = ANOMALY_REASON_COLORS.get(normalized_reason, [255, 55, 75])
+    return [*color, alpha]
+
+
 MANUAL_ANOMALY_COLUMNS = [
     "hop_id",
     "rat_id",
@@ -57,6 +85,13 @@ def load_data(data_file: Path) -> pd.DataFrame:
     if not anomaly_values.isin({"true", "false"}).all():
         raise ValueError("CSV column 'is_anomaly' must contain only true or false values.")
     data["is_anomaly"] = anomaly_values.eq("true")
+
+    if "anomaly_reason" not in data:
+        data["anomaly_reason"] = pd.Series(pd.NA, index=data.index, dtype="string")
+    data["anomaly_reason"] = data["anomaly_reason"].astype("string").str.strip()
+    missing_reasons = data["anomaly_reason"].isna() | data["anomaly_reason"].eq("")
+    data.loc[data["is_anomaly"] & missing_reasons, "anomaly_reason"] = "unspecified"
+    data.loc[~data["is_anomaly"], "anomaly_reason"] = ""
 
     data["timestamp"] = pd.to_datetime(data["timestamp"], utc=True, errors="raise")
     numeric_columns = [
@@ -218,6 +253,7 @@ def build_site_timeline(events: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFram
                     "longitude": float(current["longitude"]),
                     "cell_label": label,
                     "is_anomaly": bool(current["is_anomaly"]),
+                    "anomaly_reason": current["anomaly_reason"],
                     "color": color,
                 }
             )
@@ -256,6 +292,7 @@ def build_site_timeline(events: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFram
                         from_position, to_position
                     ),
                     "is_anomaly": bool(current["is_anomaly"]),
+                    "anomaly_reason": current["anomaly_reason"],
                     "color": color,
                 }
             )
@@ -269,6 +306,7 @@ def build_site_timeline(events: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFram
             "longitude",
             "cell_label",
             "is_anomaly",
+            "anomaly_reason",
             "color",
         ],
     )
@@ -285,6 +323,7 @@ def build_site_timeline(events: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFram
             "to_position",
             "distance_meters",
             "is_anomaly",
+            "anomaly_reason",
             "color",
         ],
     )
@@ -413,6 +452,26 @@ def main() -> None:
     cells["anomalies_in_window"] = (
         cells["tower_key"].map(anomaly_counts).fillna(0).astype(int)
     )
+    reason_counts = (
+        events.loc[events["is_anomaly"]]
+        .groupby(["tower_key", "anomaly_reason"])
+        .size()
+        .unstack(fill_value=0)
+    )
+    reason_count_columns = {}
+    for reason in reason_counts.columns:
+        count_column = f"reason_count_{reason}"
+        cells[count_column] = (
+            cells["tower_key"].map(reason_counts[reason]).fillna(0).astype(int)
+        )
+        reason_count_columns[reason] = count_column
+    if reason_count_columns:
+        reason_columns = list(reason_count_columns.values())
+        column_reasons = {column: reason for reason, column in reason_count_columns.items()}
+        cells["anomaly_reason"] = cells[reason_columns].idxmax(axis=1).map(column_reasons)
+        cells.loc[cells["anomalies_in_window"].eq(0), "anomaly_reason"] = ""
+    else:
+        cells["anomaly_reason"] = ""
     cells["label"] = cells["network"].astype(str) + " / " + cells["eci_nci"].astype(str)
     cells["details"] = cells.apply(
         lambda row: (
@@ -433,19 +492,50 @@ def main() -> None:
             anomalies_in_window=("anomalies_in_window", "sum"),
         )
     )
-    sites["color"] = sites["anomalies_in_window"].map(
-        lambda count: [*ANOMALY_COLOR, 220]
-        if count
-        else [95, 117, 139, 150]
+    if reason_count_columns:
+        site_reason_counts = cells.groupby(
+            ["latitude", "longitude"], as_index=False
+        )[reason_columns].sum()
+        sites = sites.merge(
+            site_reason_counts, on=["latitude", "longitude"], how="left"
+        )
+        sites["anomaly_reason"] = (
+            sites[reason_columns].idxmax(axis=1).map(column_reasons)
+        )
+        sites.loc[sites["anomalies_in_window"].eq(0), "anomaly_reason"] = ""
+    else:
+        sites["anomaly_reason"] = ""
+    sites["color"] = sites.apply(
+        lambda row: (
+            anomaly_reason_color(row["anomaly_reason"], 220)
+            if row["anomalies_in_window"]
+            else [95, 117, 139, 150]
+        ),
+        axis=1,
     )
-    sites["label"] = sites["anomalies_in_window"].map(
-        lambda count: "Tower site with labeled anomaly" if count else "Tower site"
+    sites["label"] = sites.apply(
+        lambda row: (
+            f"Tower site; {anomaly_reason_label(row['anomaly_reason'])}"
+            if row["anomalies_in_window"]
+            else "Tower site"
+        ),
+        axis=1,
+    )
+    sites["anomaly_reason_details"] = sites.apply(
+        lambda row: ", ".join(
+            f"{anomaly_reason_label(reason)}: {int(row[column])}"
+            for reason, column in reason_count_columns.items()
+            if row[column] > 0
+        )
+        or "none",
+        axis=1,
     )
     sites["details"] = sites.apply(
         lambda row: (
             f"{row['cell_count']} cell IDs: {row['cell_ids']}; "
             f"{row['events_in_window']} observations in selected interval; "
-            f"{row['anomalies_in_window']} labeled anomalies"
+            f"{row['anomalies_in_window']} labeled anomalies; "
+            f"reasons: {row['anomaly_reason_details']}"
         ),
         axis=1,
     )
@@ -500,7 +590,10 @@ def main() -> None:
         "Use the sidebar interval to focus playback on a shorter period."
     )
     if show_anomalies:
-        st.caption("Red sites and trajectory segments indicate rows labeled as anomalies.")
+        st.caption(
+            "Anomaly colors: red = detour or ping-pong; teal = isolated speed spike. "
+            "Tower sites use the most common reason, with all reason counts in the tooltip."
+        )
 
     window_start_seconds = float(time_window[0] * 3600)
     window_end_seconds = max(window_start_seconds + 0.000001, float(time_window[1] * 3600))
@@ -617,23 +710,22 @@ def main() -> None:
         active_positions = set(
             zip(current_sites["latitude"], current_sites["longitude"])
         )
-        anomalous_positions = set(
-            zip(
-                current_sites.loc[current_sites["is_anomaly"], "latitude"],
-                current_sites.loc[current_sites["is_anomaly"], "longitude"],
-            )
-        )
+        anomalous_positions = {
+            (site.latitude, site.longitude): site.anomaly_reason
+            for site in current_sites.itertuples(index=False)
+            if site.is_anomaly
+        }
+
+        def sector_color(row: pd.Series) -> list[int]:
+            position = (row["latitude"], row["longitude"])
+            if position in anomalous_positions:
+                return anomaly_reason_color(anomalous_positions[position], 150)
+            if position in active_positions:
+                return [235, 82, 68, 105]
+            return [78, 111, 145, 35]
+
         live_sectors = sectors.copy()
-        live_sectors["color"] = live_sectors.apply(
-            lambda row: (
-                [*ANOMALY_COLOR, 150]
-                if (row["latitude"], row["longitude"]) in anomalous_positions
-                else [235, 82, 68, 105]
-                if (row["latitude"], row["longitude"]) in active_positions
-                else [78, 111, 145, 35]
-            ),
-            axis=1,
-        )
+        live_sectors["color"] = live_sectors.apply(sector_color, axis=1)
 
         trail_start = current_time - pd.Timedelta(minutes=trail_lifetime_minutes)
         visible_hops = all_hops.loc[
@@ -653,7 +745,7 @@ def main() -> None:
             if hop.distance_meters / 1000 > large_jump_threshold_km:
                 flags.append("Long jump")
             if hop.is_anomaly:
-                color = [*ANOMALY_COLOR, alpha]
+                color = anomaly_reason_color(hop.anomaly_reason, alpha)
             elif hop.hop_id in manual_anomaly_ids:
                 color = [190, 60, 220, alpha]
             elif "Short dwell" in flags and "Long jump" in flags:
@@ -672,7 +764,7 @@ def main() -> None:
             )
             flag_label = ", ".join(flags) if flags else "No threshold flag"
             if hop.is_anomaly:
-                flag_label = f"{flag_label}; labeled anomaly"
+                flag_label = f"{flag_label}; {anomaly_reason_label(hop.anomaly_reason)}"
             if hop.hop_id in manual_anomaly_ids:
                 flag_label = f"{flag_label}; manually marked anomaly"
             hop_time = hop.timestamp.strftime("%Y-%m-%d %H:%M:%S.%f UTC")
@@ -696,20 +788,23 @@ def main() -> None:
 
         current_markers = []
         for site in current_sites.itertuples(index=False):
+            details = (
+                f"{site.cell_label}; last observed "
+                f"{site.timestamp:%Y-%m-%d %H:%M:%S.%f} UTC"
+            )
+            if site.is_anomaly:
+                details += f"; anomaly reason: {anomaly_reason_label(site.anomaly_reason)}"
             current_markers.append(
                 {
                     "latitude": site.latitude,
                     "longitude": site.longitude,
                     "color": (
-                        [*ANOMALY_COLOR, 255]
+                        anomaly_reason_color(site.anomaly_reason)
                         if site.is_anomaly
                         else [*site.color, 255]
                     ),
                     "label": f"RAT {site.rat_id} current site",
-                    "details": (
-                        f"{site.cell_label}; last observed "
-                        f"{site.timestamp:%Y-%m-%d %H:%M:%S.%f} UTC"
-                    ),
+                    "details": details,
                 }
             )
 
@@ -824,6 +919,11 @@ def main() -> None:
                     "Distance (km)": hop.distance_meters / 1000,
                     "Dwell at destination (s)": dwell_seconds,
                     "Labeled anomaly": hop.is_anomaly,
+                    "Anomaly reason": (
+                        anomaly_reason_label(hop.anomaly_reason)
+                        if hop.is_anomaly
+                        else ""
+                    ),
                     "Review": ", ".join(flags),
                     "Manual anomaly": hop.hop_id in manual_anomaly_ids,
                 }

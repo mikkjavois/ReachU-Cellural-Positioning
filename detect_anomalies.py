@@ -153,9 +153,10 @@ def detect_trajectory_anomalies(
     overlap_factor=2.0,
     backlobe_factor=0.20,
 ) -> pd.DataFrame:
-    """Detects trajectory hopping anomalies and labels records for removal."""
+    """Detects trajectory hopping anomalies and records a reason for each label."""
     df, segments = collapse_records_to_segments(df, loc_col=loc_col)
     anom_segment_ids = set()
+    anomaly_reasons = {}
     n_seg = len(segments)
 
     # --- PASS 1: Detect Detours & Ping-Pongs ---
@@ -206,6 +207,7 @@ def detect_trajectory_anomalies(
                 if is_deviation:
                     for mid_k in intermediate_indices:
                         anom_segment_ids.add(mid_k)
+                        anomaly_reasons[mid_k] = "detour_or_ping_pong"
                     break
 
     # --- PASS 2: Detect Isolated Speed Spikes ---
@@ -250,13 +252,16 @@ def detect_trajectory_anomalies(
             speed_AB > max_speed_m_s or speed_BC > max_speed_m_s
         ) and speed_AC <= max_speed_m_s:
             anom_segment_ids.add(idx_B)
+            anomaly_reasons[idx_B] = "isolated_speed_spike"
 
     # --- MAP BACK TO ORIGINAL RECORDS ---
     df["is_anomaly"] = False
+    df["anomaly_reason"] = pd.Series(pd.NA, index=df.index, dtype="string")
 
     for seg_idx in anom_segment_ids:
         rec_indices = segments.iloc[seg_idx]["record_indices"]
         df.loc[rec_indices, "is_anomaly"] = True
+        df.loc[rec_indices, "anomaly_reason"] = anomaly_reasons[seg_idx]
 
     df = df.drop(
         columns=["loc_change", "segment_id", "timestamp_dt"]
