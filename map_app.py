@@ -1,4 +1,4 @@
-# streamlit run map_app.py [-- --csv data-one-per-second-labeled.csv]
+# streamlit run map_app.py [-- --csv data-labeled.csv]
 
 import argparse
 import hashlib
@@ -11,7 +11,7 @@ import pydeck as pdk
 import streamlit as st
 
 
-DEFAULT_DATA_FILE = Path(__file__).resolve().with_name("data-one-per-second.csv")
+DEFAULT_DATA_FILE = Path(__file__).resolve().with_name("data-labeled.csv")
 
 REQUIRED_COLUMNS = {
     "timestamp",
@@ -25,8 +25,10 @@ REQUIRED_COLUMNS = {
     "end_angle",
     "outer_radius",
     "inner_radius",
+    "is_anomaly",
 }
 EARTH_RADIUS_METERS = 6_371_008.8
+ANOMALY_COLOR = [255, 55, 75]
 RAT_COLORS = [
     [35, 122, 200],
     [174, 76, 166],
@@ -51,9 +53,10 @@ def load_data(data_file: Path) -> pd.DataFrame:
     if missing_columns:
         raise ValueError(f"CSV is missing required columns: {', '.join(sorted(missing_columns))}")
 
-    if "anomaly_label" in data.columns:
-        is_anomaly = data["anomaly_label"].astype(str).str.strip().str.casefold().eq("anomaly")
-        data = data.loc[~is_anomaly].copy()
+    anomaly_values = data["is_anomaly"].astype("string").str.strip().str.casefold()
+    if not anomaly_values.isin({"true", "false"}).all():
+        raise ValueError("CSV column 'is_anomaly' must contain only true or false values.")
+    data["is_anomaly"] = anomaly_values.eq("true")
 
     data["timestamp"] = pd.to_datetime(data["timestamp"], utc=True, errors="raise")
     numeric_columns = [
@@ -214,6 +217,7 @@ def build_site_timeline(events: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFram
                     "latitude": float(current["latitude"]),
                     "longitude": float(current["longitude"]),
                     "cell_label": label,
+                    "is_anomaly": bool(current["is_anomaly"]),
                     "color": color,
                 }
             )
@@ -251,13 +255,22 @@ def build_site_timeline(events: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFram
                     "distance_meters": haversine_distance_meters(
                         from_position, to_position
                     ),
+                    "is_anomaly": bool(current["is_anomaly"]),
                     "color": color,
                 }
             )
 
     site_timeline = pd.DataFrame(
         site_entries,
-        columns=["timestamp", "rat_id", "latitude", "longitude", "cell_label", "color"],
+        columns=[
+            "timestamp",
+            "rat_id",
+            "latitude",
+            "longitude",
+            "cell_label",
+            "is_anomaly",
+            "color",
+        ],
     )
     hop_timeline = pd.DataFrame(
         hops,
@@ -271,6 +284,7 @@ def build_site_timeline(events: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFram
             "from_position",
             "to_position",
             "distance_meters",
+            "is_anomaly",
             "color",
         ],
     )
@@ -295,7 +309,7 @@ def parse_args() -> argparse.Namespace:
         "--csv",
         type=Path,
         default=DEFAULT_DATA_FILE,
-        help="CSV file to read (default: data-one-per-second.csv)",
+        help="CSV file to read (default: data-labeled.csv)",
     )
     args, _ = parser.parse_known_args(sys.argv[1:])
     return args
@@ -325,23 +339,29 @@ def main() -> None:
         st.stop()
 
     if data.empty:
-        st.info(f"No non-anomalous observations found in {data_file.name}.")
+        st.info(f"No observations found in {data_file.name}.")
         st.stop()
 
     with st.sidebar:
         st.header("Filters")
-        rat_options = sorted(data["rat_label"].unique())
+        show_anomalies = st.toggle("Show labeled anomalies in red", value=False)
+        map_data = data if show_anomalies else data.loc[~data["is_anomaly"]].copy()
+        if map_data.empty:
+            st.info("No non-anomalous observations are available to display.")
+            st.stop()
+
+        rat_options = sorted(map_data["rat_label"].unique())
         selected_rat_ids = st.multiselect("RAT ID", rat_options, default=rat_options)
-        network_options = sorted(data["network"].astype(str).unique())
+        network_options = sorted(map_data["network"].astype(str).unique())
         selected_networks = st.multiselect(
             "Network", network_options, default=network_options
         )
         show_coverage = st.checkbox("Show coverage ranges", value=True)
         show_site_sequence = st.checkbox("Show animated hop trail", value=True)
 
-    filtered = data.loc[
-        data["rat_label"].isin(selected_rat_ids)
-        & data["network"].astype(str).isin(selected_networks)
+    filtered = map_data.loc[
+        map_data["rat_label"].isin(selected_rat_ids)
+        & map_data["network"].astype(str).isin(selected_networks)
     ].copy()
     if filtered.empty:
         st.info("Select at least one RAT ID and network with observations.")
@@ -387,6 +407,12 @@ def main() -> None:
     cells = filtered[tower_columns].drop_duplicates("tower_key").copy()
     cell_counts = events["tower_key"].value_counts().to_dict()
     cells["events_in_window"] = cells["tower_key"].map(cell_counts).fillna(0).astype(int)
+    anomaly_counts = (
+        events.loc[events["is_anomaly"], "tower_key"].value_counts().to_dict()
+    )
+    cells["anomalies_in_window"] = (
+        cells["tower_key"].map(anomaly_counts).fillna(0).astype(int)
+    )
     cells["label"] = cells["network"].astype(str) + " / " + cells["eci_nci"].astype(str)
     cells["details"] = cells.apply(
         lambda row: (
@@ -404,14 +430,22 @@ def main() -> None:
             cell_count=("tower_key", "nunique"),
             cell_ids=("tower_key", lambda values: ", ".join(sorted(set(values)))),
             events_in_window=("events_in_window", "sum"),
+            anomalies_in_window=("anomalies_in_window", "sum"),
         )
     )
-    sites["color"] = [[95, 117, 139, 150] for _ in range(len(sites))]
-    sites["label"] = "Tower site"
+    sites["color"] = sites["anomalies_in_window"].map(
+        lambda count: [*ANOMALY_COLOR, 220]
+        if count
+        else [95, 117, 139, 150]
+    )
+    sites["label"] = sites["anomalies_in_window"].map(
+        lambda count: "Tower site with labeled anomaly" if count else "Tower site"
+    )
     sites["details"] = sites.apply(
         lambda row: (
             f"{row['cell_count']} cell IDs: {row['cell_ids']}; "
-            f"{row['events_in_window']} observations in selected interval"
+            f"{row['events_in_window']} observations in selected interval; "
+            f"{row['anomalies_in_window']} labeled anomalies"
         ),
         axis=1,
     )
@@ -465,6 +499,8 @@ def main() -> None:
         f"{window_end:%Y-%m-%d %H:%M} UTC. "
         "Use the sidebar interval to focus playback on a shorter period."
     )
+    if show_anomalies:
+        st.caption("Red sites and trajectory segments indicate rows labeled as anomalies.")
 
     window_start_seconds = float(time_window[0] * 3600)
     window_end_seconds = max(window_start_seconds + 0.000001, float(time_window[1] * 3600))
@@ -581,10 +617,18 @@ def main() -> None:
         active_positions = set(
             zip(current_sites["latitude"], current_sites["longitude"])
         )
+        anomalous_positions = set(
+            zip(
+                current_sites.loc[current_sites["is_anomaly"], "latitude"],
+                current_sites.loc[current_sites["is_anomaly"], "longitude"],
+            )
+        )
         live_sectors = sectors.copy()
         live_sectors["color"] = live_sectors.apply(
             lambda row: (
-                [235, 82, 68, 105]
+                [*ANOMALY_COLOR, 150]
+                if (row["latitude"], row["longitude"]) in anomalous_positions
+                else [235, 82, 68, 105]
                 if (row["latitude"], row["longitude"]) in active_positions
                 else [78, 111, 145, 35]
             ),
@@ -608,7 +652,9 @@ def main() -> None:
                 flags.append("Short dwell")
             if hop.distance_meters / 1000 > large_jump_threshold_km:
                 flags.append("Long jump")
-            if hop.hop_id in manual_anomaly_ids:
+            if hop.is_anomaly:
+                color = [*ANOMALY_COLOR, alpha]
+            elif hop.hop_id in manual_anomaly_ids:
                 color = [190, 60, 220, alpha]
             elif "Short dwell" in flags and "Long jump" in flags:
                 color = [255, 0, 180, alpha]
@@ -625,6 +671,8 @@ def main() -> None:
                 else "ongoing / not yet known"
             )
             flag_label = ", ".join(flags) if flags else "No threshold flag"
+            if hop.is_anomaly:
+                flag_label = f"{flag_label}; labeled anomaly"
             if hop.hop_id in manual_anomaly_ids:
                 flag_label = f"{flag_label}; manually marked anomaly"
             hop_time = hop.timestamp.strftime("%Y-%m-%d %H:%M:%S.%f UTC")
@@ -652,7 +700,11 @@ def main() -> None:
                 {
                     "latitude": site.latitude,
                     "longitude": site.longitude,
-                    "color": [*site.color, 255],
+                    "color": (
+                        [*ANOMALY_COLOR, 255]
+                        if site.is_anomaly
+                        else [*site.color, 255]
+                    ),
                     "label": f"RAT {site.rat_id} current site",
                     "details": (
                         f"{site.cell_label}; last observed "
@@ -771,6 +823,7 @@ def main() -> None:
                     "To site": hop.to_site,
                     "Distance (km)": hop.distance_meters / 1000,
                     "Dwell at destination (s)": dwell_seconds,
+                    "Labeled anomaly": hop.is_anomaly,
                     "Review": ", ".join(flags),
                     "Manual anomaly": hop.hop_id in manual_anomaly_ids,
                 }
