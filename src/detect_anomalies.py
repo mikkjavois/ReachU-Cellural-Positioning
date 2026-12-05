@@ -1,5 +1,7 @@
+from pathlib import Path
+
 import pandas as pd
-from geo_util import *
+from .geo_util import *
 
 def get_effective_cell_radius(
     cell_lat,
@@ -269,6 +271,10 @@ def detect_trajectory_anomalies(
     return df
 
 if __name__ == "__main__":
-    df_labeled = detect_trajectory_anomalies(pd.read_csv("data-original.csv"))
+    data_dir = Path(__file__).resolve().parent.parent / "data"
+    input_path = data_dir / "data-original.csv"
+    output_path = data_dir / "data-labeled.csv"
+
+    df_labeled = detect_trajectory_anomalies(pd.read_csv(input_path))
     print("Detected anomalies:", df_labeled["is_anomaly"].sum())
-    df_labeled.to_csv("data-labeled.csv", index=False)
+    df_labeled.to_csv(output_path, index=False)

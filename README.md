@@ -9,11 +9,11 @@ Our goal is to investigate whether machine learning can detect unrealistic traje
 ## Repository structure
 | File                | Description                                                                           |
 |---------------------|---------------------------------------------------------------------------------------|
-| `data-original.csv`   | Original dataset provided by Reach-U.                                                 |
-| `data-labeled.csv`    | Dataset with generated anomaly labels.                                                |
-| `detect_anomalies.py` | Rule-based trajectory anomaly detection algorithm.                                    |
-| `geo_util.py`         | Functions for geographical distance and angle calculations.                           |
-| `map_app.py`          | Interactive web application for visualizing cellular tower connections and anomalies. |
+| `data/data-original.csv`   | Original dataset provided by Reach-U.                                                 |
+| `data/data-labeled.csv`    | Dataset with generated anomaly labels.                                                |
+| `src/detect_anomalies.py` | Rule-based trajectory anomaly detection algorithm.                                    |
+| `src/geo_util.py`         | Functions for geographical distance and angle calculations.                           |
+| `src/map_app.py`          | Interactive web application for visualizing cellular tower connections and anomalies. |
 | `IDS2026_HW10.ipynb`  | Data preparation, model training, evaluation and visualizations.                      |
 | `requirements.txt`    | Required Python libraries.                                                            |
 
@@ -36,9 +36,9 @@ print(sys.executable)
 
 3. Run the rule-based anomaly detection algorithm:
 ```bash
-python detect_anomalies.py
+python -m src.detect_anomalies
 ```
-This reads `data-original.csv`, detects trajectory anomalies and generates `data-labeled.csv` with two additional columns: `is_anomaly`, indicating whether a record is anomalous, and `anomaly_reason`, specifying the type of anomaly detected.
+This reads `data/data-original.csv`, detects trajectory anomalies and generates `data/data-labeled.csv` with two additional columns: `is_anomaly`, indicating whether a record is anomalous, and `anomaly_reason`, specifying the type of anomaly detected.
 
 4. Open `IDS2026_HW10.ipynb` in Jupyter Notebook and run all cells from top to bottom to reproduce the data preparation, model training, evaluation and visualizations.
 

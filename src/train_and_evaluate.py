@@ -35,7 +35,7 @@ for candidate_dir in (SCRIPT_DIR, PROJECT_ROOT / "src"):
     if candidate_dir.exists() and str(candidate_dir) not in sys.path:
         sys.path.insert(0, str(candidate_dir))
 
-from detect_anomalies import detect_trajectory_anomalies  # noqa: E402
+from .detect_anomalies import detect_trajectory_anomalies  # noqa: E402
 
 
 CAT_COLS = [
