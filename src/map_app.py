@@ -11,7 +11,7 @@ import pydeck as pdk
 import streamlit as st
 
 
-DEFAULT_DATA_FILE = Path(__file__).resolve().with_name("data-labeled.csv")
+DEFAULT_DATA_FILE = Path(__file__).resolve().parent.parent / "data" / "data-labeled.csv"
 
 REQUIRED_COLUMNS = {
     "timestamp",
