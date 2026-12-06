@@ -32,11 +32,6 @@ cd data-science-project
 ```bash
 python -m pip install -r requirements.txt
 ```
-**Tip:** Make sure to install the libraries in the same Python environment that your notebook uses. You can check which Python executable your notebook uses by running the following code in a cell:
-```py
-import sys
-print(sys.executable)
-```
 
 3. Run the rule-based anomaly detection algorithm:
 ```bash
