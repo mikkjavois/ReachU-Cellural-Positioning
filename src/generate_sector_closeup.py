@@ -21,7 +21,7 @@ MERCATOR_R = 6_378_137.0
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Generate a square 300 DPI zoomed geodesic sector-arc close-up for the poster."
+        description="Generate a square 300 DPI zoomed geodesic sector-arc close-up on the Erding anomaly."
     )
     parser.add_argument(
         "--csv",
@@ -39,13 +39,13 @@ def parse_args() -> argparse.Namespace:
         "--center-step",
         type=int,
         default=None,
-        help="Optional step index of the anomaly to zoom into (defaults to Erding anomaly / biggest jump).",
+        help="Optional step index of the anomaly to zoom into (defaults to the big red Erding anomaly).",
     )
     parser.add_argument(
         "--half-window",
         type=int,
-        default=8,
-        help="Number of steps before and after the anomaly to include in the close-up (default: 8).",
+        default=14,
+        help="Number of steps before and after the anomaly so the cleaned corridor spans edge-to-edge (default: 14).",
     )
     parser.add_argument(
         "--tiles",
@@ -240,8 +240,8 @@ def draw_scale_bar(ax: plt.Axes, mean_lat_deg: float) -> None:
     km = max(1.0, float(round(approx_km)))
     bar_len = (km * 1000.0) / cos_lat
 
-    bx = x0 + (x1 - x0) * 0.05
-    by = y0 + (y1 - y0) * 0.05
+    bx = x0 + (x1 - x0) * 0.06
+    by = y0 + (y1 - y0) * 0.06
     bh = (y1 - y0) * 0.018
     half = bar_len / 2.0
 
@@ -260,7 +260,7 @@ def draw_scale_bar(ax: plt.Axes, mean_lat_deg: float) -> None:
         fontsize=10.5,
         fontweight="bold",
         color="#0F172A",
-        bbox=dict(boxstyle="round,pad=0.15", facecolor="white", edgecolor="none", alpha=0.8),
+        bbox=dict(boxstyle="round,pad=0.15", facecolor="white", edgecolor="none", alpha=0.85),
         zorder=10,
     )
 
@@ -306,9 +306,9 @@ def load_data(csv_path: Path) -> pd.DataFrame:
     return out
 
 
-def select_closeup_window(
+def select_erding_closeup(
     df: pd.DataFrame, center_step: int | None, half_window: int
-) -> tuple[pd.DataFrame, pd.Series]:
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.Series]:
     anom_df = df[df["is_anom"]]
     if anom_df.empty:
         raise ValueError("No anomalies found in dataset.")
@@ -317,30 +317,22 @@ def select_closeup_window(
         idx = int((anom_df["step"] - center_step).abs().idxmin())
         target = df.loc[idx]
     else:
-        # Look first near Erding, Bavaria (~48.305°N, 11.907°E) to match Graph 1's focal point
+        # Target the big red anomaly right inside Erding
         erding_dist_km = haversine_m(
             anom_df["lat"].to_numpy(), anom_df["lon"].to_numpy(), 48.305, 11.907
         ) / 1000.0
-        near_erding = anom_df[erding_dist_km <= 8.0]
+        near_erding = anom_df[erding_dist_km <= 2.5]
+        if near_erding.empty:
+            near_erding = anom_df[erding_dist_km <= 5.0]
         candidates = near_erding if not near_erding.empty else anom_df
 
-        # Prefer an anomaly with valid sector geometry and a clear jump from neighboring valid points
+        # Prefer the Erding anomaly with valid sector geometry and largest outer radius
         best_idx = candidates.index[0]
         best_score = -1.0
         for r in candidates.itertuples():
-            pos = int(df.index.get_loc(r.Index))
-            local = df.iloc[max(0, pos - half_window) : min(len(df), pos + half_window + 1)]
-            valid_local = local[~local["is_anom"]]
-            if len(valid_local) < 2:
-                continue
-            jump_km = float(
-                np.min(
-                    haversine_m(valid_local["lat"].to_numpy(), valid_local["lon"].to_numpy(), r.lat, r.lon)
-                )
-                / 1000.0
-            )
-            sector_bonus = 5.0 if getattr(r, "has_sector", False) else 0.0
-            score = jump_km + sector_bonus
+            rad_km = (float(r.radius_m) / 1000.0) if getattr(r, "has_sector", False) else 0.0
+            prox_bonus = max(0.0, 2.5 - float(haversine_m(r.lat, r.lon, 48.305, 11.907) / 1000.0))
+            score = rad_km + prox_bonus
             if score > best_score:
                 best_score = score
                 best_idx = r.Index
@@ -348,7 +340,8 @@ def select_closeup_window(
 
     center_pos = int(df.index.get_loc(target.name))
     win = df.iloc[max(0, center_pos - half_window) : min(len(df), center_pos + half_window + 1)].copy()
-    return win, target
+    core_win = df.iloc[max(0, center_pos - 5) : min(len(df), center_pos + 6)].copy()
+    return win, core_win, target
 
 
 # ---------------------------------------------------------------------------
@@ -361,7 +354,7 @@ def main() -> None:
     plt.rcParams.update({"font.family": "sans-serif", "figure.facecolor": "white"})
 
     df = load_data(args.csv)
-    win, target = select_closeup_window(df, args.center_step, args.half_window)
+    win, core_win, target = select_erding_closeup(df, args.center_step, args.half_window)
 
     clean = win[~win["is_anom"]].copy()
     anom = win[win["is_anom"]].copy()
@@ -369,7 +362,7 @@ def main() -> None:
     fig, ax = plt.subplots(figsize=(6.4, 6.4), constrained_layout=True)
     ax.set_facecolor("#F3F1EC")
 
-    all_px, all_py = [], []
+    target_px, target_py = [], []
     if win["has_sector"].any():
         sectors = win[win["has_sector"]].drop_duplicates(
             subset=["lat", "lon", "radius_m", "start_angle", "end_angle", "is_anom"]
@@ -379,13 +372,15 @@ def main() -> None:
                 row["lat"], row["lon"], row["radius_m"], row["start_angle"], row["end_angle"]
             )
             px, py = lonlat_to_mercator(p_lon, p_lat)
-            all_px.extend(px)
-            all_py.extend(py)
 
             is_target = np.isclose(row["lat"], target["lat"]) and np.isclose(row["lon"], target["lon"])
+            if is_target:
+                target_px.extend(px)
+                target_py.extend(py)
+
             if row["is_anom"]:
-                ax.fill(px, py, facecolor="#E63946", alpha=0.28 if is_target else 0.16, zorder=3)
-                ax.plot(px, py, color="#DC2626", ls="--", lw=1.6 if is_target else 1.1, alpha=0.85, zorder=3)
+                ax.fill(px, py, facecolor="#E63946", alpha=0.30 if is_target else 0.16, zorder=3)
+                ax.plot(px, py, color="#DC2626", ls="--", lw=1.7 if is_target else 1.1, alpha=0.85, zorder=3)
             else:
                 ax.fill(px, py, facecolor="#60A5FA", alpha=0.22, zorder=2)
                 ax.plot(px, py, color="#3B82F6", ls="-", lw=1.1, alpha=0.65, zorder=2)
@@ -398,11 +393,11 @@ def main() -> None:
     ax.scatter(clean["x"], clean["y"], s=80, facecolor="#1D4ED8", edgecolor="white", lw=1.5, zorder=6)
     ax.scatter(anom["x"], anom["y"], s=105, marker="X", facecolor="#DC2626", edgecolor="white", lw=1.3, zorder=7)
 
-    # Compute square viewport around the close-up geometry
-    xs = np.concatenate([win["x"].to_numpy(), np.array(all_px)]) if all_px else win["x"].to_numpy()
-    ys = np.concatenate([win["y"].to_numpy(), np.array(all_py)]) if all_py else win["y"].to_numpy()
+    # Keep viewport tightly centered on Erding and its red sector wedge while the cleaned line spans edge-to-edge
+    xs = np.concatenate([core_win["x"].to_numpy(), np.array(target_px)]) if target_px else core_win["x"].to_numpy()
+    ys = np.concatenate([core_win["y"].to_numpy(), np.array(target_py)]) if target_py else core_win["y"].to_numpy()
     cx, cy = 0.5 * (xs.min() + xs.max()), 0.5 * (ys.min() + ys.max())
-    half_span = max(xs.max() - xs.min(), ys.max() - ys.min(), 1800.0) * 0.62
+    half_span = max(xs.max() - xs.min(), ys.max() - ys.min(), 2200.0) * 0.65
     ax.set_xlim(cx - half_span, cx + half_span)
     ax.set_ylim(cy - half_span, cy + half_span)
     ax.set_aspect("equal")
@@ -436,7 +431,7 @@ def main() -> None:
         fontsize=8.8,
     )
 
-    draw_scale_bar(ax, float(win["lat"].mean()))
+    draw_scale_bar(ax, float(core_win["lat"].mean()))
     ax.set_title(
         f"Sector-Arc Geometry Close-Up (Step {int(target['step'])})",
         fontsize=13,
@@ -448,7 +443,7 @@ def main() -> None:
     args.out.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(args.out, dpi=args.dpi)
     plt.close(fig)
-    print(f"Saved square close-up map to: {args.out}")
+    print(f"Saved Erding close-up map to: {args.out}")
 
 
 if __name__ == "__main__":
